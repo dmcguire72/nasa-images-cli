@@ -4,6 +4,7 @@
 
 
 ```bash
+# OUT OF DATE UNTIL I GET MY PYPI ACCOUNT BACK!
 $ pip install nasa-images-cli
 $ nasa-images search <QUERY>
 ...
