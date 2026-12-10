@@ -149,17 +149,45 @@ def roman_to_arabic(text: str) -> str:
         return str(val) if val > 0 else m.group(0)
     return re.sub(pattern, replace, text, flags=re.IGNORECASE)
 
-def _normalize_search_text(text: str) -> str:
+_MISSION_ROMAN_RE = re.compile(r'^(XXX|XX|X)?(IX|IV|V?I{0,3})$', re.IGNORECASE)
+
+def _roman_token_to_arabic(tok: str, case_sensitive: bool) -> str:
+    if not tok or (case_sensitive and not tok.isupper()):
+        return tok
+    if not _MISSION_ROMAN_RE.match(tok):
+        return tok
+    val = from_roman(tok.upper())
+    return str(val) if val > 0 else tok
+
+def _numeral_variants(query: str) -> list:
+    parts = re.split(r'([\s_]+)', query)
+    to_arabic, to_roman_ = list(parts), list(parts)
+    for i, tok in enumerate(parts):
+        if i % 2:
+            continue
+        if tok.isdigit() and 1 <= int(tok) <= 39:
+            to_roman_[i] = to_roman(int(tok))
+        else:
+            to_arabic[i] = _roman_token_to_arabic(tok, case_sensitive=False)
+    return [v for v in dict.fromkeys([''.join(to_arabic), ''.join(to_roman_)]) if v != query]
+
+def _normalize_search_text(text: str, is_query: bool = False) -> str:
     text = text.replace('_', ' ')
     text = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
-    text = re.sub(r'[^a-zA-Z0-9]+', ' ', text.lower())
-    return re.sub(r'\s+', ' ', text).strip()
+    tokens = re.split(r'[^a-zA-Z0-9]+', text)
+    tokens = [_roman_token_to_arabic(t, case_sensitive=not is_query) for t in tokens if t]
+    return ' '.join(tokens).lower()
 
 def _similarity(query: str, title: str) -> float:
-    q, t = _normalize_search_text(query), _normalize_search_text(title)
+    q, t = _normalize_search_text(query, is_query=True), _normalize_search_text(title)
     if not q or not t: return 0.0
-    q_tokens, t_tokens = set(q.split()), set(t.split())
+    q_list, t_list = q.split(), t.split()
+    q_tokens, t_tokens = set(q_list), set(t_list)
     token_score = len(q_tokens & t_tokens) / max(len(q_tokens), 1)
+    q_pairs = set(zip(q_list, q_list[1:]))
+    if q_pairs:
+        t_pairs = set(zip(t_list, t_list[1:]))
+        token_score = (token_score + len(q_pairs & t_pairs) / len(q_pairs)) / 2
     seq_score = difflib.SequenceMatcher(None, q, t).ratio()
     prefix_bonus = 1.0 if t.startswith(q) else 0.0
     return (0.55 * token_score) + (0.35 * seq_score) + (0.10 * prefix_bonus)
@@ -244,16 +272,10 @@ def cmd_search(args):
                 merged_albums.setdefault(album_name, set()).update(titles)
 
     with Spinner(f"Searching {API_ROOT} for '{args.query}'..."):
-        primary_queries = get_variants(args.query)
-        merge_results(primary_queries)
-
-        if not merged_albums:
-            secondary = []
-            for q in primary_queries:
-                r, a = arabic_to_roman(q), roman_to_arabic(q)
-                if r != q: secondary.append(r)
-                if a != q: secondary.append(a)
-            merge_results(list(dict.fromkeys(secondary)))
+        queries = []
+        for v in [args.query] + _numeral_variants(args.query):
+            queries.extend(get_variants(v))
+        merge_results(list(dict.fromkeys(queries)))
 
     if not merged_albums:
         print(f"{Color.RED}No albums found for '{args.query}'.{Color.END}")
@@ -481,7 +503,11 @@ def cmd_download(args):
             if not any(l.get('rel') == 'next' for l in current_coll.get('links', [])):
                 break
             page += 1
-            current_coll = get_json(f'{base_url}?page_size=100&page={page}')['collection']
+            data = get_json(f'{base_url}?page_size=100&page={page}')
+            if not data:
+                print(f"\n{Color.YELLOW}Page {page} unavailable; continuing with {len(all_items)} items.{Color.END}")
+                break
+            current_coll = data['collection']
 
     wanted = MEDIA_CHOICES[media]
     items = [i for i in all_items if _item_field(i, 'media_type', 'image') in wanted]
